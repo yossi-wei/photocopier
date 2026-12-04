@@ -345,17 +345,16 @@ elif [ "$status_rc" -ne 0 ]; then
   failures+=("status exited $status_rc: $(printf '%s' "$status_out" | tail -2 | tr '\n' ' ')")
   failure_key status "exit $status_rc" "$status_out"
 fi
-oldest=""
+age_days=""
 if command -v sqlite3 >/dev/null && [ -f "$SPOOL/ledger.db" ]; then
   # Not -readonly: the ledger is in WAL mode, and a read-only connection cannot create the
   # -shm file SQLite removes on the last close, so it fails to open at all. A SELECT
   # writes nothing. Errors go to the log rather than silently disabling the warning.
-  oldest="$(sqlite3 -cmd '.timeout 5000' "$SPOOL/ledger.db" "select min(ingested_at) from items where state in ('ingested','processed');" 2>>"$run_log" || true)"
+  age_days="$(sqlite3 -cmd '.timeout 5000' "$SPOOL/ledger.db" "select cast(julianday('now') - julianday(min(ingested_at)) as integer) from items where state in ('ingested','processed');" 2>>"$run_log" || true)"
 fi
 warn=""
-if [ -n "$oldest" ] && [ -z "$away_run" ]; then
-  age_days=$(( ( $(date +%s) - $(date -j -u -f '%Y-%m-%dT%H:%M:%S' "${oldest%%+*}" +%s 2>/dev/null || date +%s) ) / 86400 ))
-  [ "$age_days" -ge "$BACKLOG_WARN_DAYS" ] && warn="WARNING: undelivered files have been waiting $age_days days."
+if [ -n "$age_days" ] && [ -z "$away_run" ] && [ "$age_days" -ge "$BACKLOG_WARN_DAYS" ]; then
+  warn="WARNING: undelivered files have been waiting $age_days days."
 fi
 status_warn="$(printf '%s\n' "$status_out" | grep '^WARNING: ' || true)"
 # Each WARNING line is shown once, above STATUS, so the STATUS copy leaves those lines out.
