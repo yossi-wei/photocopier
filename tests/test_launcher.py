@@ -35,6 +35,14 @@ PHONE_3 = "Phone 3/Camera Roll"
 VIDEO = "VID_20261116_093000.mp4"
 # Makes rclone's copy of this file fail, so ingest reports a failure on every pass.
 FAIL_VIDEO_COPY = {"FAKE_RCLONE_FAIL_ON": VIDEO}
+HOME_ROUTER_ADDR = "192.168.1.1"
+HOME_MAC = "3c:52:a1:00:12:7f"
+OTHER_MAC = "00:11:22:33:44:55"
+AWAY_ROUTER = "192.168.36.1"
+# The share is set up and the home router is known. One mount round, so a failed mount does
+# not wait out the retry pause.
+NAS_ONLY = {"NAS_URL": "smb://nas.example/media", "NAS_MOUNT_TRIES": "1"}
+NAS_ENV = {**NAS_ONLY, "HOME_ROUTER": HOME_ROUTER_ADDR}
 
 
 class Pass:
@@ -122,7 +130,60 @@ suffix = "phone-2"
         )
         for shim in ("pmset", "sysctl"):
             (self.shims / shim).chmod(0o755)
+        # The network and the share also answer from files: set_network says where the Mac is,
+        # `mounted` says whether the share is there, and `mount_ok` says whether a mount works.
+        self.net = tmp_path / "net"
+        self.net.mkdir()
+        self.mounted = tmp_path / "share-mounted"
+        self.mount_ok = tmp_path / "mount-succeeds"
+        self.mount_log = tmp_path / "mount.log"
+        self.ipconfig_absent = self.net / "ipconfig-absent"
+        self._shim(
+            "mount",
+            "if [ -e @MOUNTED@ ]; then "
+            'echo "//nas.example/media on $NAS_MOUNT (smbfs, nodev)"; fi\n',
+        )
+        self._shim(
+            "osascript",
+            'echo "$*" >> @MOUNT_LOG@\nif [ -e @MOUNT_OK@ ]; then touch @MOUNTED@; fi\n',
+        )
+        self._shim("dscacheutil", 'echo "ip_address: 192.168.1.50"\n')
+        self._shim("ifconfig", "cat @NET@/ifaces\n")
+        self._shim(
+            "ipconfig",
+            "if [ -e @ABSENT@ ]; then echo 'ipconfig: command not found' >&2; exit 127; fi\n"
+            "cat @NET@/router.$2 2>/dev/null || exit 1\n",
+        )
+        self._shim(
+            "arp",
+            "mac=$(awk -v ip=\"$2\" '$1 == ip { print $2; exit }' @NET@/arp 2>/dev/null)\n"
+            'if [ -n "$mac" ]; then echo "? ($2) at $mac on en0 ifscope [ethernet]"; '
+            'else echo "? ($2) -- no entry"; fi\n',
+        )
         self.set_power(battery=False, dark_wake=False)
+
+    def _shim(self, name: str, script: str) -> None:
+        """Write a PATH shim. @NAME@ stands for the quoted path of the file of that name."""
+        paths = {"MOUNTED": self.mounted, "MOUNT_OK": self.mount_ok, "MOUNT_LOG": self.mount_log,
+                 "NET": self.net, "ABSENT": self.ipconfig_absent}
+        for key, path in paths.items():
+            script = script.replace(f"@{key}@", shlex.quote(str(path)))
+        (self.shims / name).write_text("#!/bin/sh\n" + script, encoding="utf-8")
+        (self.shims / name).chmod(0o755)
+
+    def set_network(self, *, router: str | None, mac: str | None = None) -> None:
+        """Answer as a Mac would. en0 has DHCP router `router` (none means no network), and
+        `mac` is the MAC the ARP table gives the home router's address, if it has one."""
+        (self.net / "ifaces").write_text("lo0 gif0 en0 utun3\n", encoding="utf-8")
+        for path in self.net.glob("router.*"):
+            path.unlink()
+        if router is not None:
+            (self.net / "router.en0").write_text(f"{router}\n", encoding="utf-8")
+        arp = self.net / "arp"
+        if mac is None:
+            arp.unlink(missing_ok=True)
+        else:
+            arp.write_text(f"{HOME_ROUTER_ADDR} {mac}\n", encoding="utf-8")
 
     def set_power(self, *, battery: bool, dark_wake: bool) -> None:
         source = "Battery Power" if battery else "AC Power"
@@ -229,6 +290,17 @@ def backdate_source(ledger_path: Path, source_id: str, days: int) -> None:
             (when.replace("+00:00", "Z"), when, source_id),
         )
         conn.commit()
+
+
+def backdate_backlog(ledger_path: Path, days: int) -> None:
+    """Make the undelivered files as old as a copy ingested `days` ago, never sent to the NAS."""
+    when = days_ago(days).isoformat(timespec="seconds")
+    with closing(sqlite3.connect(ledger_path)) as conn:
+        cursor = conn.execute(
+            "UPDATE items SET ingested_at = ? WHERE state IN ('ingested', 'processed')", (when,)
+        )
+        conn.commit()
+    assert cursor.rowcount > 0, "setup: the first pass left no undelivered files"
 
 
 def add_silent_phone_3(p: Pass, remote_root: Path) -> None:
@@ -739,3 +811,160 @@ class TestLauncherFailureDedupe:
         scheduled.set_summary_date(date.today() - timedelta(days=1))
         scheduled.run()
         assert not (scheduled.state / "last-failure").exists()
+
+
+def mounted_share_was_attempted(p: Pass) -> bool:
+    return p.mount_log.exists()
+
+
+class TestLauncherAwayFromHome:
+    def test_away_summary_is_quiet_about_an_old_backlog(self, scheduled: Pass) -> None:
+        """Files waiting for the NAS are not a problem while the Mac is away from it."""
+        scheduled.set_network(router=AWAY_ROUTER)
+        scheduled.run(NAS_ENV)
+        backdate_backlog(scheduled.spool / "ledger.db", days=5)
+        email = scheduled.next_day_summary(NAS_ENV)
+        assert scheduled.subjects()[-1].endswith("OK, away from home"), email
+        assert (
+            f"Away from home since {date.today():%Y-%m-%d} (on another network, "
+            f"router {AWAY_ROUTER}), so delivery waits until you are back."
+        ) in email, email
+        assert "WARNING: undelivered" not in email, email
+        log = scheduled.run_log()
+        assert "== ingest" in log and "== process" in log, log
+
+    def test_at_home_an_old_backlog_still_needs_attention(self, scheduled: Pass) -> None:
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=HOME_MAC)
+        scheduled.run(NAS_ENV)
+        backdate_backlog(scheduled.spool / "ledger.db", days=5)
+        email = scheduled.next_day_summary(NAS_ENV)
+        assert scheduled.subjects()[-1].endswith("needs attention"), email
+        assert_once_above_status(email, "WARNING: undelivered files have been waiting 5 days.")
+
+    def test_without_home_router_an_old_backlog_is_reported_as_before(
+        self, scheduled: Pass
+    ) -> None:
+        scheduled.set_network(router=AWAY_ROUTER)
+        scheduled.run(NAS_ONLY)
+        backdate_backlog(scheduled.spool / "ledger.db", days=5)
+        email = scheduled.next_day_summary(NAS_ONLY)
+        assert scheduled.subjects()[-1].endswith("needs attention"), email
+        assert_once_above_status(email, "WARNING: undelivered files have been waiting 5 days.")
+        assert mounted_share_was_attempted(scheduled), "without HOME_ROUTER the mount is tried"
+
+    def test_away_from_home_the_mount_is_not_attempted(self, scheduled: Pass) -> None:
+        scheduled.set_network(router=AWAY_ROUTER)
+        scheduled.run(NAS_ENV)
+        assert not mounted_share_was_attempted(scheduled), scheduled.mount_log.exists()
+        assert (
+            f"away from home: on another network, router {AWAY_ROUTER}; "
+            "not trying to mount the NAS"
+        ) in scheduled.run_log()
+
+    def test_at_home_the_missing_share_is_mounted(self, scheduled: Pass) -> None:
+        scheduled.mount_ok.touch()
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=HOME_MAC)
+        scheduled.run(NAS_ENV)
+        assert mounted_share_was_attempted(scheduled), scheduled.run_log()
+        assert "NAS mounted at" in scheduled.run_log()
+
+    def test_a_lookalike_router_is_tried_and_a_failed_mount_is_quiet(
+        self, scheduled: Pass
+    ) -> None:
+        scheduled.state.mkdir(parents=True)
+        (scheduled.state / "home-router-mac").write_text(f"{HOME_MAC}\n", encoding="utf-8")
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=OTHER_MAC)
+        scheduled.run(NAS_ENV)
+        backdate_backlog(scheduled.spool / "ledger.db", days=5)
+        email = scheduled.next_day_summary(NAS_ENV)
+        assert mounted_share_was_attempted(scheduled), scheduled.run_log()
+        assert scheduled.subjects()[-1].endswith("OK, away from home"), email
+        assert "Away from home since" in email and "not the home router" in email, email
+        assert (scheduled.state / "home-router-mac").read_text().strip() == HOME_MAC
+
+    def test_a_real_failure_while_away_still_needs_attention(self, scheduled: Pass) -> None:
+        fake_bin(scheduled, 'if [ "$1" = ingest ]; then echo boom; exit 3; fi\nexit 0\n')
+        scheduled.set_network(router=AWAY_ROUTER)
+        email = scheduled.next_day_summary(NAS_ENV)
+        assert scheduled.subjects()[-1].endswith("needs attention"), email
+        assert "ingest exited 3: boom" in email, email
+        assert "Away from home since" in email, email
+
+    def test_a_share_mounted_over_a_vpn_runs_as_before(self, scheduled: Pass) -> None:
+        scheduled.mounted.touch()
+        scheduled.set_network(router=AWAY_ROUTER)
+        email = scheduled.next_day_summary(NAS_ENV)
+        assert not mounted_share_was_attempted(scheduled), email
+        assert "== flush" in scheduled.run_log(), scheduled.run_log()
+        assert "Away from home since" not in email, email
+        assert not scheduled.subjects()[-1].endswith("OK, away from home"), email
+
+
+class TestHomeRouterLearning:
+    def test_a_share_mounted_at_home_teaches_the_router_mac(self, scheduled: Pass) -> None:
+        scheduled.mount_ok.touch()
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=HOME_MAC)
+        scheduled.run(NAS_ENV)
+        assert (scheduled.state / "home-router-mac").read_text().strip() == HOME_MAC
+        assert f"learned the home router's MAC: {HOME_MAC}" in scheduled.run_log()
+
+    def test_a_mount_that_fails_teaches_nothing(self, scheduled: Pass) -> None:
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=HOME_MAC)
+        scheduled.run(NAS_ENV)
+        assert not (scheduled.state / "home-router-mac").exists()
+
+    def test_away_from_home_teaches_nothing(self, scheduled: Pass) -> None:
+        scheduled.mount_ok.touch()
+        scheduled.set_network(router=AWAY_ROUTER, mac=OTHER_MAC)
+        scheduled.run(NAS_ENV)
+        assert not (scheduled.state / "home-router-mac").exists()
+
+    def test_a_changed_router_mac_is_relearned_after_a_successful_mount(
+        self, scheduled: Pass
+    ) -> None:
+        scheduled.state.mkdir(parents=True)
+        (scheduled.state / "home-router-mac").write_text(f"{OTHER_MAC}\n", encoding="utf-8")
+        scheduled.mount_ok.touch()
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=HOME_MAC)
+        scheduled.run(NAS_ENV)
+        assert (scheduled.state / "home-router-mac").read_text().strip() == HOME_MAC
+        assert f"changed from {OTHER_MAC} to {HOME_MAC}" in scheduled.run_log()
+
+
+class TestAwaySince:
+    def test_first_away_pass_records_the_date_and_the_next_keeps_it(
+        self, scheduled: Pass
+    ) -> None:
+        scheduled.set_network(router=AWAY_ROUTER)
+        scheduled.run(NAS_ENV)
+        since = scheduled.state / "away-since"
+        assert since.read_text().strip() == date.today().isoformat()
+        since.write_text("2026-11-20\n", encoding="utf-8")
+        email = scheduled.next_day_summary(NAS_ENV)
+        assert since.read_text().strip() == "2026-11-20", "the next away pass moved the date"
+        assert "Away from home since 2026-11-20" in email, email
+
+    def test_being_home_clears_the_away_date(self, scheduled: Pass) -> None:
+        scheduled.state.mkdir(parents=True)
+        (scheduled.state / "away-since").write_text("2026-11-20\n", encoding="utf-8")
+        scheduled.set_network(router=HOME_ROUTER_ADDR, mac=HOME_MAC)
+        scheduled.run(NAS_ENV)
+        assert not (scheduled.state / "away-since").exists()
+
+
+class TestUnreadableNetwork:
+    def test_ifconfig_that_fails_counts_as_unknown(self, scheduled: Pass) -> None:
+        scheduled.set_network(router=AWAY_ROUTER)
+        (scheduled.net / "ifaces").unlink()
+        scheduled.run(NAS_ENV)
+        log = scheduled.run_log()
+        assert mounted_share_was_attempted(scheduled), log
+        assert "away from home" not in log, log
+
+    def test_ipconfig_not_found_counts_as_unknown(self, scheduled: Pass) -> None:
+        scheduled.set_network(router=AWAY_ROUTER)
+        scheduled.ipconfig_absent.touch()
+        scheduled.run(NAS_ENV)
+        log = scheduled.run_log()
+        assert mounted_share_was_attempted(scheduled), log
+        assert "away from home" not in log, log
