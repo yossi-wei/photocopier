@@ -13,6 +13,7 @@
 #   NAS_URL             smb://host/share, enables mounting the share when it is not mounted ()
 #   NAS_MOUNT_TRIES     rounds of mount attempts before giving up for this pass (3)
 #   NAS_MOUNT_WAIT      seconds between rounds, for a network still coming up (15)
+#   HOME_ROUTER         the home router's address, e.g. 192.168.1.1; away from it, the run skips the NAS quietly ()
 #   STATE_DIR           state and logs               ($HOME/.local/state/photocopier)
 #   NAS_JOBS_LOCK       lock shared with other NAS jobs ($HOME/.local/state/nas-jobs/lock)
 #   NOTIFY_CMD          run as: $NOTIFY_CMD "<subject>" "<message>"; empty disables email ()
@@ -40,6 +41,7 @@ NAS_MOUNT_TRIES="${NAS_MOUNT_TRIES:-3}"
 LOCK_ALERT_HOURS="${LOCK_ALERT_HOURS:-24}"
 [[ "$LOCK_ALERT_HOURS" =~ ^[0-9]+$ ]] || LOCK_ALERT_HOURS=24
 NAS_MOUNT_WAIT="${NAS_MOUNT_WAIT:-15}"
+HOME_ROUTER="${HOME_ROUTER:-}"
 STATUS_TIMEOUT="${STATUS_TIMEOUT:-300}"
 STEP_KILL_GRACE="${STEP_KILL_GRACE:-30}"
 SKIP_DARK_WAKE_ON_BATTERY="${SKIP_DARK_WAKE_ON_BATTERY:-1}"
@@ -171,6 +173,43 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 have_lock=1; echo $$ > "$LOCK/pid"; echo photocopier > "$LOCK/job"; started_of $$ > "$LOCK/started"
 
+# -- where the Mac is: home, lookalike, away, or unknown (see HOME_ROUTER) -------------------
+# Read each Ethernet or Wi-Fi interface's DHCP router, not the default route: a VPN owns the
+# default route, while en0 still shows the home router. The router's MAC, learned
+# while the share mounts at home, tells the home router from another one on the same address.
+HOME_MAC_FILE="$STATE_DIR/home-router-mac"
+location=unknown; location_why=""; router_mac=""
+locate() {
+  location=unknown; location_why=""; router_mac=""
+  [ -n "$HOME_ROUTER" ] || return 0
+  command -v ifconfig >/dev/null && command -v ipconfig >/dev/null || return 0
+  local ifaces ifc router rc on_home="" other="" learned
+  ifaces="$(with_timeout 5 ifconfig -l 2>/dev/null)" || return 0
+  for ifc in $ifaces; do
+    case "$ifc" in en*) ;; *) continue ;; esac
+    rc=0
+    router="$(with_timeout 5 ipconfig getoption "$ifc" router 2>/dev/null)" || rc=$?
+    case "$rc" in 127|142) return 0 ;; esac  # not found, or hung: unknown, not away
+    [ -n "$router" ] || continue
+    if [ "$router" = "$HOME_ROUTER" ]; then on_home=1; break; fi
+    other="$router"
+  done
+  if [ -z "$on_home" ]; then
+    location=away
+    if [ -n "$other" ]; then location_why="on another network, router $other"; else location_why="no network"; fi
+    return 0
+  fi
+  router_mac="$(with_timeout 5 arp -n "$HOME_ROUTER" 2>/dev/null | sed -nE 's/.* at ([0-9a-fA-F:]+) on .*/\1/p' | head -1)"
+  learned="$(cat "$HOME_MAC_FILE" 2>/dev/null || true)"
+  if [ -n "$router_mac" ] && [ -n "$learned" ] && [ "$router_mac" != "$learned" ]; then
+    location=lookalike
+    location_why="the router at $HOME_ROUTER has MAC $router_mac, not the home router's $learned"
+  else
+    location=home; location_why="on the home network, router $HOME_ROUTER"
+  fi
+}
+locate
+
 # -- NAS availability ----------------------------------------------------------------
 # After a restart or a trip, a bare host name like `freenas` often has no cached address,
 # and mounting by it hangs until the timeout; its Bonjour name, `freenas.local`, resolves
@@ -213,9 +252,30 @@ mounted_elsewhere() {
   mount | sed -nE "s#^.*/$share on (/Volumes/$share-[0-9]+) \(smbfs.*#\1#p" | head -1
 }
 
-if ! is_mounted && [ -n "$NAS_URL" ]; then try_mount || true; fi
-nas_note=""
-if ! is_mounted; then
+if ! is_mounted && [ -n "$NAS_URL" ]; then
+  if [ "$location" = away ]; then
+    log "away from home: $location_why; not trying to mount the NAS"
+  else
+    try_mount || true
+  fi
+fi
+if is_mounted && { [ "$location" = home ] || [ "$location" = lookalike ]; } && [ -n "$router_mac" ]; then
+  learned="$(cat "$HOME_MAC_FILE" 2>/dev/null || true)"
+  if [ "$learned" != "$router_mac" ]; then
+    printf '%s\n' "$router_mac" > "$HOME_MAC_FILE"
+    if [ -n "$learned" ]; then log "home router's MAC changed from $learned to $router_mac; relearned it"
+    else log "learned the home router's MAC: $router_mac"; fi
+  fi
+fi
+nas_note=""; away_run=""
+if is_mounted; then
+  rm -f "$STATE_DIR/away-since"
+elif [ "$location" = away ] || [ "$location" = lookalike ]; then
+  away_run=1
+  [ -f "$STATE_DIR/away-since" ] || date +%F > "$STATE_DIR/away-since"
+  nas_note="Away from home since $(cat "$STATE_DIR/away-since") ($location_why), so delivery waits until you are back. Files are safe in the spool and OneDrive."
+else
+  [ "$location" = home ] && rm -f "$STATE_DIR/away-since"
   nas_note="NAS not mounted at $NAS_MOUNT, so delivery was skipped. Files are safe in the spool and OneDrive."
   elsewhere="$(mounted_elsewhere)"
   [ -n "$elsewhere" ] && nas_note+=" The share is mounted at $elsewhere instead: a leftover folder at $NAS_MOUNT is probably in the way."
@@ -293,7 +353,7 @@ if command -v sqlite3 >/dev/null && [ -f "$SPOOL/ledger.db" ]; then
   oldest="$(sqlite3 -cmd '.timeout 5000' "$SPOOL/ledger.db" "select min(ingested_at) from items where state in ('ingested','processed');" 2>>"$run_log" || true)"
 fi
 warn=""
-if [ -n "$oldest" ]; then
+if [ -n "$oldest" ] && [ -z "$away_run" ]; then
   age_days=$(( ( $(date +%s) - $(date -j -u -f '%Y-%m-%dT%H:%M:%S' "${oldest%%+*}" +%s 2>/dev/null || date +%s) ) / 86400 ))
   [ "$age_days" -ge "$BACKLOG_WARN_DAYS" ] && warn="WARNING: undelivered files have been waiting $age_days days."
 fi
@@ -326,7 +386,7 @@ compose() {
 # that carries the failure counts as its email.
 key="$(printf '%s\n' ${failure_keys[@]+"${failure_keys[@]}"} | sort | shasum | cut -c1-16)"
 if [ -n "$summary_due" ]; then
-  verdict="OK"; [ -n "$problem" ] && verdict="needs attention"
+  verdict="OK"; [ -n "$away_run" ] && verdict="OK, away from home"; [ -n "$problem" ] && verdict="needs attention"
   subj="photocopier daily summary on $(hostname -s): $verdict"
   if notify "$subj" "$(compose)"; then
     echo "$today" > "$STATE_DIR/summary-date"

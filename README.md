@@ -109,6 +109,12 @@ scheduler needs it, and is configured only through environment variables (see it
   after a restart or a trip;
 - treats "NAS not mounted" as normal: ingest still runs and spools, delivery waits, and the
   summary says so (and says when the share landed at `/Volumes/media-1` instead);
+- with `HOME_ROUTER` set (the home router's address), recognizes a run away from home, where
+  no Ethernet or Wi-Fi interface has that router, and skips the mount attempt. The summary then
+  reads `OK, away from home` with the date the absence began, and the backlog warning waits
+  until the Mac is home. A share mounted over a VPN runs as usual. The router's MAC is learned
+  the first time the share mounts at home, so a different router on the same address is not
+  mistaken for home;
 - puts a time limit on every step and on the reporting `status` call (`STATUS_TIMEOUT`,
   300 s). A step that runs out of time is stopped with everything it started, rclone
   included, before the lock is released;
